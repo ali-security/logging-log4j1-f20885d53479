@@ -1,0 +1,174 @@
+# Build and test log4j 1.2.17 on the ali-security fork.
+# Upstream (Apache log4j 1.2, SVN/Gump era) has no GitHub Actions CI; this
+# workflow reproduces the project's own Maven build ("mvn package" per INSTALL),
+# whose test phase runs the Ant "runAll" suite of tests/build.xml through
+# maven-antrun-plugin, on a Java 7 JDK (pom compiles with source/target 1.4).
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space/comma separated tests/build.xml test targets (e.g. 'Core SocketServer NTEventLogAppender'); empty runs the full suite"
+        required: false
+        default: ""
+
+env:
+  MAVEN_VERSION: 3.6.3
+  ANT_VERSION: 1.9.16
+  # setup-java no longer resolves Zulu 7 by version; fetch Azul's last JDK 7 build directly.
+  ZULU7: zulu7.56.0.11-ca-jdk7.0.352
+
+jobs:
+  build:
+    name: build-and-test (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache JDK 7/Maven/Ant distributions
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sealtools
+          key: ${{ runner.os }}-sealtools-${{ env.ZULU7 }}-maven-${{ env.MAVEN_VERSION }}-ant-${{ env.ANT_VERSION }}
+
+      - name: Download JDK 7, Maven and Ant (Java 7 compatible)
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          T="$RUNNER_TEMP/sealtools"
+          mkdir -p "$T"
+          curl -fsSL -o "$T/jdk7.tar.gz" "https://cdn.azul.com/zulu/bin/${ZULU7}-linux_x64.tar.gz"
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" | tar -xz -C "$T"
+          curl -fsSL "https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.tar.gz" | tar -xz -C "$T"
+
+      - name: Set up JDK 7
+        uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: ${{ runner.temp }}/sealtools/jdk7.tar.gz
+          java-version: "7.0.352"
+          architecture: x64
+          cache: maven
+
+      - name: Put Maven and Ant on PATH
+        run: |
+          echo "$RUNNER_TEMP/sealtools/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/sealtools/apache-ant-${ANT_VERSION}/bin" >> "$GITHUB_PATH"
+          echo "ANT_HOME=$RUNNER_TEMP/sealtools/apache-ant-${ANT_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build and test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -o pipefail
+          java -version
+          mvn -v
+          if [ -z "$TEST_FILTER" ]; then
+            # Full build: compile, run tests/build.xml "runAll" (antrun, test phase), package the bundle jar.
+            mvn -B clean verify -Dmaven.site.skip=true 2>&1 | tee build-test.log
+          else
+            # Scoped run: build the jar without the antrun runAll execution, then run only the named Ant test targets.
+            mvn -B clean process-test-classes org.apache.felix:maven-bundle-plugin:2.1.0:bundle -Dmaven.site.skip=true 2>&1 | tee build-test.log
+            TARGETS=$(echo "$TEST_FILTER" | tr ',' ' ')
+            ant -f tests/build.xml -Dlog4j.jar="$PWD/target/classes" -Dproject.lib.home="$PWD/target" -Dm2_repo="$HOME/.m2/repository" $TARGETS 2>&1 | tee -a build-test.log
+          fi
+
+      - name: Test summary
+        if: always() && hashFiles('build-test.log') != ''
+        run: |
+          echo "================ log4j test summary (Ant junit, tests/build.xml) ================"
+          awk '
+            /\[junit\] Running / { cur=$NF; next }
+            /\[junit\] Tests run: / && cur != "" {
+              line=$0; sub(/.*Tests run: /, "", line)
+              split(line, a, /, /)
+              run=a[1]; sub(/Failures: /, "", a[2]); sub(/Errors: /, "", a[3])
+              printf "  %-60s run=%s failures=%s errors=%s\n", cur, run, a[2], a[3]
+              suites++; tr+=run; tf+=a[2]; te+=a[3]; cur=""
+            }
+            END {
+              printf "TOTAL: %d suites, %d tests run, %d passed, %d failures, %d errors, 0 skipped\n", suites, tr, tr-tf-te, tf, te
+            }' build-test.log
+          echo "Not part of upstream's runAll suite (tests/build.xml), so not run here:"
+          echo "  Syslog, Socket, DRFA, RFA, ERFA - standalone targets upstream never wired into runAll"
+          echo "  NTEventLogAppender - Windows-only (if=is-windows); run by the windows job of this workflow"
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
+
+  nteventlog:
+    name: NTEventLogAppender test (windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache JDK 7/Maven/Ant distributions
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sealtools
+          key: ${{ runner.os }}-sealtools-${{ env.ZULU7 }}-maven-${{ env.MAVEN_VERSION }}-ant-${{ env.ANT_VERSION }}
+
+      - name: Download JDK 7, Maven and Ant (Java 7 compatible)
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          T="$(cygpath -u "$RUNNER_TEMP")/sealtools"
+          mkdir -p "$T"
+          cd "$T"
+          curl -fsSL -o jdk7.zip "https://cdn.azul.com/zulu/bin/${ZULU7}-win_x64.zip"
+          curl -fsSLO "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.zip"
+          curl -fsSLO "https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.zip"
+          7z x -bd -y "apache-maven-${MAVEN_VERSION}-bin.zip" > /dev/null
+          7z x -bd -y "apache-ant-${ANT_VERSION}-bin.zip" > /dev/null
+          rm -f apache-*.zip
+
+      - name: Set up JDK 7
+        uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: ${{ runner.temp }}/sealtools/jdk7.zip
+          java-version: "7.0.352"
+          architecture: x64
+          cache: maven
+
+      - name: Put Maven and Ant on PATH
+        run: |
+          echo "$RUNNER_TEMP\\sealtools\\apache-maven-${MAVEN_VERSION}\\bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP\\sealtools\\apache-ant-${ANT_VERSION}\\bin" >> "$GITHUB_PATH"
+          echo "ANT_HOME=$RUNNER_TEMP\\sealtools\\apache-ant-${ANT_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build classes and NTEventLogAppender.dll (MinGW, pom ntdll execution)
+        run: |
+          java -version
+          mvn.cmd -v
+          gcc --version | head -1
+          mvn.cmd -B clean process-test-classes -Dmaven.site.skip=true
+          ls -l target/*.dll
+
+      - name: Run NTEventLogAppender test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -o pipefail
+          if [ -n "$TEST_FILTER" ] && ! echo "$TEST_FILTER" | grep -q NTEventLogAppender; then
+            echo "test-filter does not select NTEventLogAppender; no Windows-only test to run"
+          else
+            ROOT=$(pwd -W)
+            M2=$(cygpath -w "$HOME/.m2/repository")
+            ant.bat -f tests/build.xml "-Dlog4j.jar=$ROOT/target/classes" "-Dproject.lib.home=$ROOT/target" "-Dm2_repo=$M2" NTEventLogAppender 2>&1 | tee nt-test.log
+            echo "================ log4j Windows test summary ================"
+            grep -E "\[junit\] (Running|Tests run:)" nt-test.log
+            grep -q "\[junit\] Running org.apache.log4j.nt.NTEventLogAppenderTest" nt-test.log
+            # ant.bat may not propagate a failing exit status through bash; check Ant's own verdict too.
+            grep -q "BUILD SUCCESSFUL" nt-test.log
+          fi

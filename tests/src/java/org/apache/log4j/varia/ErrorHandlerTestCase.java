@@ -53,6 +53,18 @@ public class ErrorHandlerTestCase extends TestCase {
     super(name);
   }
 
+  /**
+   * Run test1 before test2 (declaration order, as on JDK 6): test2's
+   * PropertyConfigurator never instantiates FALLBACK, so it compares the
+   * output/temp that test1 wrote. JDK 7+ reflection order is unspecified.
+   */
+  public static junit.framework.Test suite() {
+    junit.framework.TestSuite suite = new junit.framework.TestSuite();
+    suite.addTest(new ErrorHandlerTestCase("test1"));
+    suite.addTest(new ErrorHandlerTestCase("test2"));
+    return suite;
+  }
+
   public void setUp() {
     root = Logger.getRootLogger();
     logger = Logger.getLogger("test");
